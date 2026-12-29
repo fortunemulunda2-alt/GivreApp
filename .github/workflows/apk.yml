@@ -1,0 +1,171 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Creer le projet
+        run: |
+          P=app/src/main
+          J=$P/java/com/congelateur/app
+          mkdir -p $J $P/res/xml
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          E
+          cat > build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          E
+          cat > app/build.gradle.kts <<'E'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.congelateur.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.congelateur.app"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          E
+          cat > $P/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <application android:label="GivreApp" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".AdminReceiver" android:exported="true"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          E
+          cat > $P/res/xml/device_admin.xml <<'E'
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies />
+          </device-admin>
+          E
+          cat > $J/AdminReceiver.kt <<'E'
+          package com.congelateur.app
+
+          class AdminReceiver : android.app.admin.DeviceAdminReceiver()
+          E
+          cat > $J/MainActivity.kt <<'E'
+          package com.congelateur.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.pm.ApplicationInfo
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.widget.*
+          import java.io.File
+
+          class MainActivity : Activity() {
+              private lateinit var dpm: DevicePolicyManager
+              private lateinit var admin: ComponentName
+              private lateinit var list: ListView
+              private var apps = listOf<ApplicationInfo>()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  dpm = getSystemService(DevicePolicyManager::class.java)
+                  admin = ComponentName(this, AdminReceiver::class.java)
+                  list = ListView(this)
+                  val quit = Button(this)
+                  quit.text = "Tout dégeler et retirer les droits"
+                  quit.setOnClickListener { confirmRemoval() }
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.fitsSystemWindows = true
+                  root.addView(quit)
+                  root.addView(list)
+                  setContentView(root)
+                  list.setOnItemClickListener { _, _, position, _ -> toggle(apps[position]) }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun isOwner() = dpm.isDeviceOwnerApp(packageName)
+
+              private fun isFrozen(pkg: String) = isOwner() && dpm.isApplicationHidden(admin, pkg)
+
+              private fun refresh() {
+                  if (!isOwner()) toast("Droits Device Owner non activés")
+                  apps = packageManager.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
+                      .filter { it.packageName != packageName }
+                      .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+                      .filter { File(it.sourceDir).exists() }
+                      .filter { it.flags and ApplicationInfo.FLAG_INSTALLED != 0 || isFrozen(it.packageName) }
+                      .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
+                  val labels = apps.map {
+                      val mark = if (isFrozen(it.packageName)) "❄️ " else ""
+                      mark + it.loadLabel(packageManager)
+                  }
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+              }
+
+              private fun toggle(app: ApplicationInfo) {
+                  if (!isOwner()) return toast("Active d'abord les droits Device Owner")
+                  val freeze = !isFrozen(app.packageName)
+                  if (!dpm.setApplicationHidden(admin, app.packageName, freeze)) toast("Échec")
+                  refresh()
+              }
+
+              private fun confirmRemoval() {
+                  if (!isOwner()) return toast("Aucun droit à retirer")
+                  AlertDialog.Builder(this)
+                      .setMessage("Dégeler toutes les applications et retirer les droits ?")
+                      .setPositiveButton("Oui") { _, _ -> removeOwner() }
+                      .setNegativeButton("Non", null)
+                      .show()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun removeOwner() {
+                  val failed = apps.filter { isFrozen(it.packageName) }
+                      .count { !dpm.setApplicationHidden(admin, it.packageName, false) }
+                  if (failed == 0) dpm.clearDeviceOwnerApp(packageName)
+                  else toast("Certaines applications n'ont pas pu être dégelées")
+                  refresh()
+              }
+
+              private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+          }
+          E
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: givreapp-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
